@@ -255,6 +255,40 @@ index a5f9d23c..32e558cd 100644
    "catalog": true,
    "vendor": "Google",
    "tagline": "Google's agent-first terminal CLI, successor to Gemini CLI."
+diff --git a/workspace/frontend/app/layout.tsx b/workspace/frontend/app/layout.tsx
+index 25cc0a22..3f1d9854 100644
+--- a/workspace/frontend/app/layout.tsx
++++ b/workspace/frontend/app/layout.tsx
+@@ -39,6 +39,18 @@ export const viewport: Viewport = {
+   viewportFit: 'cover',
+ };
+ 
++const LAN_HTTP_POLYFILL = `(function(){try{
++if(typeof crypto!=='undefined'&&typeof crypto.randomUUID!=='function'){
++  var uuid=function(){var b=new Uint8Array(16);if(typeof crypto.getRandomValues==='function'){crypto.getRandomValues(b);}else{for(var i=0;i<16;i++)b[i]=Math.floor(Math.random()*256);}b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;var h='';for(var j=0;j<16;j++){h+=(b[j]<16?'0':'')+b[j].toString(16);}return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);};
++  try{Object.defineProperty(crypto,'randomUUID',{value:uuid,configurable:true,writable:true});}catch(_){crypto.randomUUID=uuid;}
++}
++if(typeof navigator!=='undefined'&&(!navigator.clipboard||typeof navigator.clipboard.writeText!=='function')){
++  var writeText=function(text){return new Promise(function(resolve,reject){try{var ta=document.createElement('textarea');ta.value=String(text==null?'':text);ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.top='-9999px';ta.style.left='-9999px';ta.style.opacity='0';document.body.appendChild(ta);ta.focus();ta.select();ta.setSelectionRange(0,ta.value.length);var ok=document.execCommand('copy');document.body.removeChild(ta);if(ok)resolve();else reject(new Error('execCommand copy failed'));}catch(e){reject(e);}});};
++  var clip=navigator.clipboard?Object.assign({},navigator.clipboard,{writeText:writeText}):{writeText:writeText};
++  try{Object.defineProperty(navigator,'clipboard',{value:clip,configurable:true});}catch(_){}
++}
++}catch(_){}})();`;
++
+ export default async function RootLayout({
+   children,
+ }: {
+@@ -52,7 +64,9 @@ export default async function RootLayout({
+ 
+   return (
+     <html lang={locale} suppressHydrationWarning>
+-      <head />
++      <head>
++        <script dangerouslySetInnerHTML={{ __html: LAN_HTTP_POLYFILL }} />
++      </head>
+       {/* `suppressHydrationWarning` here is for the browser, not for us:
+           extensions routinely stamp attributes onto <body> (cz-shortcut-listen,
+           grammarly-*, …) before React hydrates, and each one raises a mismatch
 diff --git a/workspace/frontend/app/login/page.tsx b/workspace/frontend/app/login/page.tsx
 index 01228110..107fb268 100644
 --- a/workspace/frontend/app/login/page.tsx
@@ -736,7 +770,7 @@ index 5ef4c775..7b4af8eb 100644
                  <FieldSeparator />
                  <Field orientation="horizontal">
 diff --git a/workspace/frontend/lib/api.ts b/workspace/frontend/lib/api.ts
-index d9a62fc6..23eedc88 100644
+index 06524b0f..122dca7d 100644
 --- a/workspace/frontend/lib/api.ts
 +++ b/workspace/frontend/lib/api.ts
 @@ -795,9 +795,9 @@ class WorkspaceApi {
@@ -759,7 +793,7 @@ index d9a62fc6..23eedc88 100644
      return this.request(`/v1/workspaces/${this.workspaceId}/channels/${channelName}`, {
        method: 'PATCH',
        body: JSON.stringify(body),
-@@ -3097,6 +3098,11 @@ class WorkspaceApi {
+@@ -3099,6 +3100,11 @@ class WorkspaceApi {
  
  /** GET /v1/agents/{agent}/usage. Times are unix ms. */
  export interface AgentUsage {
@@ -772,10 +806,10 @@ index d9a62fc6..23eedc88 100644
    generated_at: number;
    windows: { days: number; since: number; replies: number; threads: number }[];
 diff --git a/workspace/frontend/lib/i18n/messages/en-US.ts b/workspace/frontend/lib/i18n/messages/en-US.ts
-index 66b3265a..844cd16c 100644
+index a2f19d9d..91a8a130 100644
 --- a/workspace/frontend/lib/i18n/messages/en-US.ts
 +++ b/workspace/frontend/lib/i18n/messages/en-US.ts
-@@ -3333,7 +3333,7 @@ export const messages = {
+@@ -3332,7 +3332,7 @@ export const messages = {
      loadFailed: 'Could not read usage. Try again later.',
      quota: 'Provider balance and quota',
      notProvided: 'Not provided',
