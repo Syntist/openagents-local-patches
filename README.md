@@ -20,6 +20,8 @@ Reproducible collection of all local patches, host CLI helpers, systemd user ser
 6. **Update-Safe Automation**
    - `bin/agn` wrapper automatically re-applies all 5 `agent-launcher` patches after every `agn update`.
    - `agn-patches/daily-update.sh` & `deploy/update.sh` use `git pull --rebase --autostash` and `podman-compose up -d --build --force-recreate` so local patches survive updates.
+7. **LAN HTTP Non-Secure Context Polyfills (`workspace/frontend/app/layout.tsx`)**
+   - Polyfills `crypto.randomUUID()` (via `crypto.getRandomValues`) and `navigator.clipboard.writeText()` (via `execCommand('copy')`) so Shared Browser takeover and Copy buttons work cleanly over plain HTTP LAN URLs (e.g. `http://10.0.0.17:3000`).
 
 ## Repository Layout
 

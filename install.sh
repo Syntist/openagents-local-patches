@@ -32,7 +32,7 @@ echo "[4/6] Installing user systemd units..."
 mkdir -p "$HOME/.config/systemd/user"
 cp "$SCRIPT_DIR/systemd/"* "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload || true
-systemctl --user enable --now openagents-quota.service openagents-run-info.service openagents-daily-update.timer || true
+systemctl --user enable --now openagents-quota.service openagents-run-info.service || true
 
 echo "[5/6] Installing agent playbooks..."
 mkdir -p "$HOME/.openagents/agents/orchestrator" "$HOME/.openagents/agents/manager" "$HOME/.gemini" "$HOME/.codex"
