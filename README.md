@@ -17,8 +17,9 @@ Reproducible collection of all local patches, host CLI helpers, systemd user ser
    - Strict delegate-only `orchestrator` playbook (`playbooks/orchestrator-AGENTS.md`) balancing load across `codex` and `agy` subscriptions.
 5. **Per-Thread Project Folder (`workingDir`), Antigravity Model Catalog & Local Password Auth**
    - `agn-patches/thread-cwd.js`, `agn-patches/antigravity-models.js`, `agn-patches/codex-show-hidden-models.js`, `local_auth.py`, `sync_cli_catalog.py`.
-6. **Update-Safe Automation**
-   - `bin/agn` wrapper automatically re-applies all 5 `agent-launcher` patches after every `agn update`.
+6. **Update-Safe Automation & Activity-Aware Watchdog**
+   - `agn-patches/agy-watch.js` (`agy-watch-module.js`) prevents Antigravity 5-minute idle timeouts while `oa-subagent` workers or native background shell/build tasks are running, surfaces real timeout errors, and sends live status updates.
+   - `bin/agn` wrapper automatically re-applies all 6 `agent-launcher` patches after every `agn update`.
    - `agn-patches/daily-update.sh` & `deploy/update.sh` use `git pull --rebase --autostash` and `podman-compose up -d --build --force-recreate` so local patches survive updates.
 7. **LAN HTTP Non-Secure Context Polyfills (`workspace/frontend/app/layout.tsx`)**
    - Polyfills `crypto.randomUUID()` (via `crypto.getRandomValues`) and `navigator.clipboard.writeText()` (via `execCommand('copy')`) so Shared Browser takeover and Copy buttons work cleanly over plain HTTP LAN URLs (e.g. `http://10.0.0.17:3000`).

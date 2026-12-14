@@ -17,6 +17,7 @@ if [[ "${1:-}" == "update" ]]; then
     "$NODE_BIN" "$HOME/.openagents/patches/agy-auto.js"
     [[ -f "$HOME/.openagents/patches/thread-cwd.js" ]] && "$NODE_BIN" "$HOME/.openagents/patches/thread-cwd.js"
     [[ -f "$HOME/.openagents/patches/generic-subagent-protocol.js" ]] && "$NODE_BIN" "$HOME/.openagents/patches/generic-subagent-protocol.js"
+    "$NODE_BIN" "$HOME/.openagents/patches/agy-watch.js"
     if "$REAL_AGN" status >/dev/null 2>&1; then
       echo "[openagents-patch] Restarting daemon to load patched module..."
       "$REAL_AGN" restart

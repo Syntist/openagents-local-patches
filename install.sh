@@ -48,6 +48,7 @@ if [[ -x "$NODE_BIN" ]]; then
   "$NODE_BIN" "$HOME/.openagents/patches/agy-auto.js"
   "$NODE_BIN" "$HOME/.openagents/patches/thread-cwd.js"
   "$NODE_BIN" "$HOME/.openagents/patches/generic-subagent-protocol.js"
+  "$NODE_BIN" "$HOME/.openagents/patches/agy-watch.js"
 else
   echo "  Warning: $NODE_BIN not found; install agn first then re-run patch scripts."
 fi
