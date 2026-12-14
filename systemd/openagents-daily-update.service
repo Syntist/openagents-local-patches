@@ -2,6 +2,7 @@
 Description=OpenAgents daily update (mise, server/UI, agn)
 [Service]
 Type=oneshot
+KillMode=none
 ExecStart=/home/syntist/.openagents/patches/daily-update.sh
 StandardOutput=append:/home/syntist/.openagents/logs/daily-update.log
 StandardError=append:/home/syntist/.openagents/logs/daily-update.log
