@@ -1,0 +1,9 @@
+[Unit]
+Description=Local OpenAgents quota socket
+[Service]
+ExecStart=/usr/bin/python3 %h/openagents/deploy/quota_bridge.py
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+[Install]
+WantedBy=default.target

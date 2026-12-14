@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: docker.io/library/postgres:16
+    environment:
+      POSTGRES_DB: openagents
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 20
+
+  redis:
+    image: docker.io/library/redis:7
+
+  backend:
+    build:
+      context: ../workspace/backend
+      dockerfile: backend.Dockerfile
+    environment:
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@postgres:5432/openagents
+      REDIS_URL: redis://redis:6379/0
+      AUTH_MODE: workspace_token
+      CORS_ORIGINS: ${FRONTEND_ORIGIN}
+      LOCAL_QUOTA_OWNER: admin@localhost
+      LOCAL_QUOTA_WORKSPACE: b69ab1c6-2c30-44e1-a8f4-88fccaa0eb46
+      FILE_STORAGE_PATH: /data/files
+      WORKSPACE_SESSION_SECRET: ${WORKSPACE_SESSION_SECRET}
+      LOCAL_ADMIN_PASSWORD: ${LOCAL_ADMIN_PASSWORD}
+      ROUTER_LLM_PROVIDER: ${ROUTER_LLM_PROVIDER:-anthropic}
+      ROUTER_LLM_BASE_URL: ${ROUTER_LLM_BASE_URL:-}
+      ROUTER_LLM_API_KEY: ${ROUTER_LLM_API_KEY:-}
+      ROUTER_LLM_MODEL: ${ROUTER_LLM_MODEL:-}
+    volumes:
+      - /home/syntist/Documents:/data/files
+      - /home/syntist/.openagents/quota:/run/local-quota:ro
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ../workspace/frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${PUBLIC_API_URL}
+        NEXT_PUBLIC_FIRST_PARTY_HOSTNAMES: ${PUBLIC_HOSTNAME}
+        NEXT_PUBLIC_INLINE_LOGIN: "1"
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:

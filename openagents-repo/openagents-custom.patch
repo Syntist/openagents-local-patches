@@ -1,0 +1,814 @@
+diff --git a/workspace/backend/app/main.py b/workspace/backend/app/main.py
+index b8f46072..cdc8a6ae 100644
+--- a/workspace/backend/app/main.py
++++ b/workspace/backend/app/main.py
+@@ -25,6 +25,7 @@ from app.services.routine_backoff import ROUTINE_STUCK_MS
+ # load before any request can write permission rows.
+ import app.services.permission_cache  # noqa: E402,F401
+ from app.routers import public_profiles
++from app.routers import local_auth
+ from app.routers import external_agents, imported_sessions, live_previews, personal_settings, hub, mcp, oauth, public_shares, web_projects, reactions, agent_services, account, agent_profile, app_version, approvals, auth, briefs, browser, cloud_agents, devices, hosted_agents, events, feedback, fetch, files, grants, groups, integrations, invites, issues, knowledge, model_access, network, nodes, notifications, onboarding, read_state, registry, routines, search, shares, sharing, tasks, thread_access, timers, todos, watches, workflows, workspaces
+ 
+ logging.basicConfig(level=logging.INFO)
+@@ -467,6 +468,10 @@ async def lifespan(app: FastAPI):
+             from app import models  # noqa: F401 — ensure all models are registered
+             Base.metadata.create_all(bind=engine)
+             logger.info("SQLite: auto-created tables")
++        else:
++            from sqlalchemy import text as _sa_text
++            with engine.begin() as conn:
++                conn.execute(_sa_text("ALTER TABLE channels ADD COLUMN IF NOT EXISTS working_dir TEXT"))
+     except Exception as e:
+         logger.error("LIFESPAN: database import failed: %s", e)
+ 
+@@ -739,6 +744,7 @@ app.include_router(thread_access.router)
+ app.include_router(agent_profile.router)
+ app.include_router(briefs.router)
+ app.include_router(auth.router)
++app.include_router(local_auth.router)
+ app.include_router(browser.router)
+ app.include_router(cloud_agents.router)
+ app.include_router(hosted_agents.router)
+diff --git a/workspace/backend/app/models.py b/workspace/backend/app/models.py
+index 200ef60e..772bb571 100644
+--- a/workspace/backend/app/models.py
++++ b/workspace/backend/app/models.py
+@@ -257,6 +257,7 @@ class Channel(Base):
+     # Structured workflow selected for this thread ("workflow" mode). The live
+     # run lives in workflow_runs, keyed by this channel's name.
+     workflow_id = Column(Text, nullable=True)
++    working_dir = Column(Text, nullable=True)
+     status = Column(Text, default="active")           # active | archived | deleted
+     # A shared browsing label only; routing, privacy, and membership are unchanged.
+     is_channel = Column(Boolean, nullable=False, default=False, server_default=text("FALSE"))
+diff --git a/workspace/backend/app/mods/workspace_mod.py b/workspace/backend/app/mods/workspace_mod.py
+index f5e345e8..1dff24c9 100644
+--- a/workspace/backend/app/mods/workspace_mod.py
++++ b/workspace/backend/app/mods/workspace_mod.py
+@@ -1670,6 +1670,26 @@ async def _route_with_llm(
+ 
+     from app.services import router_health
+ 
++    blocked = set()
++    if (not dedicated_classifier and
++            config.ROUTER_LLM_BASE_URL == "http://host.containers.internal:9099/v1"):
++        import asyncio as aio
++        from app.services.local_quota import routing_limits
++        blocked, classifier_empty = await aio.to_thread(
++            routing_limits, workspace.id, {
++                name: (m.agent_type, m.model, m.owner_email)
++                for name, m in members.items() if name in candidate_names
++            })
++        if classifier_empty:
++            # Human auto-routing starts in ask mode. Avoid a doomed CLI run.
++            return []
++        if blocked:
++            prompt += ("\nUnavailable agents: " + ", ".join(sorted(map(_prompt_inline, blocked)))
++                       + ". For general work choose an available, equally suitable participant. "
++                       "If the intended agent is unavailable or no suitable alternative exists, "
++                       + ("return ask. " if allow_human_stop else "return stop. ")
++                       + "Preserve audience and stop rules.")
++
+     def classify(client, provider, model, max_tokens):
+         if provider == "openai":
+             response = client.chat.completions.create(
+@@ -1761,6 +1781,8 @@ async def _route_with_llm(
+                     return []
+                 agent_name = None
+             else:
++                if canonical in blocked:
++                    return []
+                 agent_name = canonical
+                 # Reject self-loops — router sometimes picks the agent
+                 # who just spoke. Sender's adapter skips own messages but
+@@ -1788,7 +1810,7 @@ async def _route_with_llm(
+                     "LLM router returned stop/invalid for human message — "
+                     "routing to fallback %s instead", fallback,
+                 )
+-                return fallback
++                return [n for n in fallback if n not in blocked]
+         return []
+ 
+     except Exception as e:
+@@ -1800,7 +1822,7 @@ async def _route_with_llm(
+             try:
+                 fallback = _fallback_targets(new_event, channel, [], online_set)
+                 if fallback:
+-                    return fallback
++                    return [n for n in fallback if n not in blocked]
+             except Exception:
+                 pass
+         return []
+diff --git a/workspace/backend/app/routers/agent_profile.py b/workspace/backend/app/routers/agent_profile.py
+index e9e3bb88..6f23c596 100644
+--- a/workspace/backend/app/routers/agent_profile.py
++++ b/workspace/backend/app/routers/agent_profile.py
+@@ -275,9 +275,7 @@ def agent_usage(
+     last 7 and 30 days. DMs and threads hidden from the viewer are left out,
+     so the profile says nothing about conversations they cannot open.
+ 
+-    This is the only usage the workspace knows. Tokens, spend and quota live
+-    with the agent's provider (and its sign-in on the device), which report
+-    nothing here; the client says so rather than showing a zero.
++    A self-hosted owner may also see live provider limits.
+     """
+     from sqlalchemy import and_, case, or_
+     from app.models import EventRecord
+@@ -308,7 +306,12 @@ def agent_usage(
+     windows = [{"days": days, "since": now_ms - days * day_ms,
+                 "replies": int(row[2 * i] or 0), "threads": int(row[2 * i + 1] or 0)}
+                for i, days in enumerate(USAGE_WINDOWS_DAYS)]
+-    return success_response({"agent_name": member.agent_name, "generated_at": now_ms, "windows": windows})
++    from app.services.local_quota import read_limits
++    result = {"agent_name": member.agent_name, "generated_at": now_ms, "windows": windows}
++    limits = read_limits(workspace.id, viewer, member)
++    if limits:
++        result["limits"] = limits
++    return success_response(result)
+ 
+ 
+ # ---------------------------------------------------------------------------
+diff --git a/workspace/backend/app/routers/events.py b/workspace/backend/app/routers/events.py
+index 21863dde..71e360ed 100644
+--- a/workspace/backend/app/routers/events.py
++++ b/workspace/backend/app/routers/events.py
+@@ -435,6 +435,10 @@ def send_event(
+         if sender.kind == "human" and sender.email:
+             metadata[ACTING_FOR] = sender.email
+ 
++    if body.type == "workspace.message.posted" and source and body.target:
++        from app.services.run_info import annotate
++        annotate(db, workspace, source, body.target, metadata)
++
+     # Build ONM Event
+     event = Event(
+         type=body.type,
+diff --git a/workspace/backend/app/routers/network.py b/workspace/backend/app/routers/network.py
+index a85f23aa..d25ce69c 100644
+--- a/workspace/backend/app/routers/network.py
++++ b/workspace/backend/app/routers/network.py
+@@ -640,6 +640,7 @@ def discover(
+             "response_mode": c.response_mode or "proactive",
+             "orchestration_instruction": c.orchestration_instruction,
+             "workflow_id": c.workflow_id,
++            "working_dir": c.working_dir,
+             "participants": [p.agent_name for p in (c.participants or []) if not (builtin_yumi and p.agent_name == "yumi" and c.name not in personal_names)],
+             "created_at": created_at_ts,
+             "last_event_at": c.last_event_at,
+diff --git a/workspace/backend/app/routers/workspaces.py b/workspace/backend/app/routers/workspaces.py
+index a39ea328..07541f46 100644
+--- a/workspace/backend/app/routers/workspaces.py
++++ b/workspace/backend/app/routers/workspaces.py
+@@ -110,6 +110,7 @@ class ChannelUpdateRequest(BaseModel):
+     orchestration_mode: Optional[str] = None  # "dynamic" | "workflow"
+     orchestration_instruction: Optional[str] = None  # legacy free-text plan
+     workflow_id: Optional[str] = None  # structured workflow to drive this thread ("" clears)
++    working_dir: Optional[str] = None  # per-thread project folder on host ("" clears)
+     auto_title: bool = False  # When True, title update is from auto-titling (don't mark as manually set)
+ 
+ class WorkspaceUpdateRequest(BaseModel):
+@@ -224,6 +225,7 @@ def _format_channel(ch: Channel, db=None) -> dict:
+         "responseMode": ch.response_mode or "proactive",
+         "orchestrationInstruction": ch.orchestration_instruction,
+         "workflowId": ch.workflow_id,
++        "workingDir": ch.working_dir,
+         "resumeFrom": ch.resume_from,
+         "forkedFrom": ch.forked_from,
+         "status": ch.status,
+@@ -2157,6 +2159,7 @@ def update_channel(
+     protected = any(value is not None for value in (
+         body.title, body.status, body.master_agent, body.visibility, body.director_email, body.is_channel,
+         body.response_mode, body.orchestration_mode, body.orchestration_instruction, body.workflow_id,
++        body.working_dir,
+     ))
+     if protected and not can_manage_thread_settings(db, viewer, channel):
+         return json_response(ResponseCode.FORBIDDEN, "Only the thread owner or an admin in this thread can change its settings")
+@@ -2211,6 +2214,14 @@ def update_channel(
+     if body.orchestration_instruction is not None:
+         # Empty string clears the plan; otherwise store the trimmed text.
+         channel.orchestration_instruction = body.orchestration_instruction.strip() or None
++    if body.working_dir is not None:
++        wd = body.working_dir.strip()
++        if not wd:
++            channel.working_dir = None
++        else:
++            if len(wd) > 500 or any(ord(ch) < 32 for ch in wd) or not (wd.startswith("/") or wd.startswith("~/") or wd == "~"):
++                return json_response(ResponseCode.BAD_REQUEST, "working_dir must be an absolute path starting with / or ~")
++            channel.working_dir = wd
+     if body.workflow_id is not None:
+         wid = body.workflow_id.strip()
+         if wid != (channel.workflow_id or "") or not wid:
+diff --git a/workspace/backend/app/services/agent_registry.py b/workspace/backend/app/services/agent_registry.py
+index 96f3d68a..129d7735 100644
+--- a/workspace/backend/app/services/agent_registry.py
++++ b/workspace/backend/app/services/agent_registry.py
+@@ -153,6 +153,15 @@ def _summary(entry: dict) -> dict:
+ def _detail(entry: dict) -> dict:
+     out = dict(entry)
+     out["models"] = _resolve_models(entry.get("models"))
++    # Self-hosted fallback when no paired device supplies account models.
++    root = _registry_dir()
++    if root and entry.get("name") in ("codex", "antigravity"):
++        try:
++            local = json.loads((root / "local/cli.json").read_text())[entry["name"]]
++            ids = {m["id"] for m in local}
++            out["models"] = local + [m for m in out["models"] if m["id"] not in ids]
++        except (OSError, ValueError, KeyError, TypeError):
++            pass
+     # The provider a referenced list comes from (claude -> anthropic), so a
+     # client can tell whether an agent pointed at another endpoint can use it.
+     # None for a list the agent's own vendor curates.
+diff --git a/workspace/backend/backend.Dockerfile b/workspace/backend/backend.Dockerfile
+index 7183f012..4413f797 100644
+--- a/workspace/backend/backend.Dockerfile
++++ b/workspace/backend/backend.Dockerfile
+@@ -13,8 +13,10 @@ RUN pip install --no-cache-dir -r requirements.txt
+ 
+ # Production uses Browser Fabric (cloud) via BROWSERFABRIC_API_KEY — all
+ # browser operations are proxied via REST API, no local Chromium needed.
+-# For local-browser dev mode, install playwright and run
+-# `playwright install chromium`.
++# For local-browser self-hosted mode, install Chromium and its OS deps.
++RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
++    && playwright install --with-deps chromium \
++    && rm -rf /var/lib/apt/lists/*
+ 
+ # Copy application code
+ COPY . .
+diff --git a/workspace/backend/registry/antigravity.json b/workspace/backend/registry/antigravity.json
+index a5f9d23c..32e558cd 100644
+--- a/workspace/backend/registry/antigravity.json
++++ b/workspace/backend/registry/antigravity.json
+@@ -60,6 +60,15 @@
+   "models": {
+     "provider": "google"
+   },
++  "workspace_model": true,
++  "resolve_env": {
++    "rules": [
++      {
++        "from": "LLM_MODEL",
++        "to": "ANTIGRAVITY_MODEL"
++      }
++    ]
++  },
+   "catalog": true,
+   "vendor": "Google",
+   "tagline": "Google's agent-first terminal CLI, successor to Gemini CLI."
+diff --git a/workspace/frontend/app/login/page.tsx b/workspace/frontend/app/login/page.tsx
+index 01228110..107fb268 100644
+--- a/workspace/frontend/app/login/page.tsx
++++ b/workspace/frontend/app/login/page.tsx
+@@ -1,29 +1,102 @@
+ 'use client';
+-import { Suspense, useEffect, useState } from 'react';
++
++import { Suspense, useEffect, useState, type FormEvent } from 'react';
+ import { useSearchParams } from 'next/navigation';
+ import { useOpenAgentsAuth } from '@/lib/openagents-auth-context';
+-import { useT } from '@/lib/i18n';
++import { getApiBaseUrl } from '@/lib/api-base';
++import { saveWorkspaceSession } from '@/lib/workspace-session';
+ import { Button } from '@/components/ui/reui/button';
+ 
+-function Login() {
+-  const t = useT();
+-  const { user, idToken, loading, signIn } = useOpenAgentsAuth();
++function LocalLogin() {
++  const { user, idToken, loading } = useOpenAgentsAuth();
+   const params = useSearchParams();
++  const [password, setPassword] = useState('');
+   const [busy, setBusy] = useState(false);
+   const [error, setError] = useState('');
++
+   const target = params.get('returnTo') || '/';
+-  // Only same-origin application paths may be used as the return destination.
+-  const returnTo = target.startsWith('/') && !target.startsWith('//') && !target.includes('\\') && !target.startsWith('/login') ? target : '/';
+-  useEffect(() => { if (!loading && user && idToken) window.location.replace(returnTo); }, [loading, user, idToken, returnTo]);
+-  return <main className="flex min-h-screen flex-col items-center justify-center gap-5 bg-background p-8">
+-    <h1 className="text-xl font-semibold">{t('workspaceGate.signInTitle')}</h1>
+-    <p className="max-w-md text-center text-sm text-muted-foreground">{t('workspaceGate.signInBody')}</p>
+-    <Button disabled={loading || busy} onClick={async () => {
+-      setBusy(true); setError('');
+-      try { await signIn(); } catch (e) { setError(e instanceof Error ? e.message : t('workspaceGate.loadFailedTitle')); }
+-      finally { setBusy(false); }
+-    }}>{t('workspaceGate.logIn')}</Button>
+-    {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+-  </main>;
++  const returnTo =
++    target.startsWith('/') &&
++    !target.startsWith('//') &&
++    !target.includes('\\') &&
++    !target.startsWith('/login')
++      ? target
++      : '/';
++
++  useEffect(() => {
++    if (!loading && user && idToken) {
++      window.location.replace(returnTo);
++    }
++  }, [loading, user, idToken, returnTo]);
++
++  async function onSubmit(e: FormEvent) {
++    e.preventDefault();
++    if (!password || busy) return;
++    setBusy(true);
++    setError('');
++    try {
++      const res = await fetch(`${getApiBaseUrl()}/v1/auth/local-login`, {
++        method: 'POST',
++        headers: { 'Content-Type': 'application/json' },
++        body: JSON.stringify({ password }),
++      });
++      const json = await res.json().catch(() => null);
++      if (!res.ok || !json?.data?.session_token) {
++        throw new Error(json?.message || `Sign-in failed (${res.status})`);
++      }
++      saveWorkspaceSession({
++        token: json.data.session_token,
++        email: json.data.email,
++        displayName: json.data.display_name ?? null,
++        expiresAt: Math.floor(new Date(json.data.expires_at).getTime() / 1000),
++      });
++      window.location.replace(returnTo);
++    } catch (err) {
++      setError(err instanceof Error ? err.message : 'Sign-in failed');
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  return (
++    <main className="flex min-h-screen flex-col items-center justify-center bg-background p-6">
++      <form
++        onSubmit={onSubmit}
++        className="flex w-full max-w-sm flex-col gap-4 rounded-xl border bg-card p-6 shadow-sm"
++      >
++        <div className="space-y-1">
++          <h1 className="text-xl font-semibold">OpenAgents Sign In</h1>
++          <p className="text-sm text-muted-foreground">
++            Enter your admin password to continue.
++          </p>
++        </div>
++        <input
++          type="password"
++          autoFocus
++          required
++          value={password}
++          onChange={(e) => setPassword(e.target.value)}
++          placeholder="Password"
++          aria-label="Password"
++          className="h-10 w-full rounded-md border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-ring"
++        />
++        <Button type="submit" disabled={loading || busy || !password}>
++          {busy ? 'Signing in...' : 'Sign In'}
++        </Button>
++        {error && (
++          <p role="alert" className="text-sm text-destructive">
++            {error}
++          </p>
++        )}
++      </form>
++    </main>
++  );
++}
++
++export default function LoginPage() {
++  return (
++    <Suspense>
++      <LocalLogin />
++    </Suspense>
++  );
+ }
+-export default function LoginPage() { return <Suspense><Login /></Suspense>; }
+diff --git a/workspace/frontend/components/agents/agent-usage-card.tsx b/workspace/frontend/components/agents/agent-usage-card.tsx
+index 099e73e5..4f311b77 100644
+--- a/workspace/frontend/components/agents/agent-usage-card.tsx
++++ b/workspace/frontend/components/agents/agent-usage-card.tsx
+@@ -1,11 +1,4 @@
+ 'use client';
+-/**
+- * The agent profile's usage: what this workspace recorded of the agent's work
+- * (replies and threads over 7 and 30 days, with when it was counted), and its
+- * provider quota — which no agent reports to the workspace, so it reads "Not
+- * provided", with a link to the provider's own usage page where one is known.
+- * Zero is a count; "not provided" is unknown. They never share a look.
+- */
+ import { useCallback, useEffect, useRef, useState } from 'react';
+ import { ArrowUpRight, RefreshCw } from 'lucide-react';
+ import { Button } from '@/components/ui/button';
+@@ -58,6 +51,14 @@ export function AgentUsageCard({ agent }: { agent: WorkspaceAgent }) {
+   useEffect(() => { setUsage(null); void load(); }, [load]);
+ 
+   const link = providerUsageLink(device);
++  const limits = usage?.agent_name === agent.agentName ? usage.limits : null;
++  useEffect(() => {
++    if (!limits) return;
++    const timer = window.setInterval(() => {
++      if (!document.hidden) void load();
++    }, 60000);
++    return () => window.clearInterval(timer);
++  }, [limits, load]);
+ 
+   return (
+     <section className="space-y-2 py-4" aria-label={t('agentUsage.section')}>
+@@ -92,10 +93,10 @@ export function AgentUsageCard({ agent }: { agent: WorkspaceAgent }) {
+ 
+       <div className="space-y-1">
+         <p className="text-xs font-medium text-foreground/80">{t('agentUsage.quota')}</p>
+-        <p className="text-xs text-muted-foreground">
++        {limits ? <QuotaWindows limits={limits} /> : <p className="text-xs text-muted-foreground">
+           <span className="font-medium text-foreground/70">{t('agentUsage.notProvided')}</span>
+           {' · '}{t('agentUsage.quotaHint')}
+-        </p>
++        </p>}
+         {link && (
+           <Button variant="link" size="xs" className="h-auto px-0" asChild>
+             <a href={link.url} target="_blank" rel="noreferrer">
+@@ -107,3 +108,45 @@ export function AgentUsageCard({ agent }: { agent: WorkspaceAgent }) {
+     </section>
+   );
+ }
++
++function QuotaWindows({ limits }: { limits: NonNullable<AgentUsage['limits']> }) {
++  const [now, setNow] = useState(Date.now);
++  useEffect(() => {
++    const timer = window.setInterval(() => setNow(Date.now()), 10000);
++    return () => window.clearInterval(timer);
++  }, []);
++  const format = new Intl.DateTimeFormat(undefined, {
++    month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
++  });
++  return (
++    <div className="space-y-2 text-xs tabular-nums">
++      <div className="flex justify-between gap-2 text-muted-foreground">
++        <span>{limits.provider} limits</span>
++        <span>Checked {new Date(limits.checked).toLocaleTimeString()}</span>
++      </div>
++      {limits.windows.map(({ label, left, reset }) => {
++        const mins = Math.ceil(((reset || 0) - now) / 60000);
++        const countdown = mins >= 1440 ? Math.floor(mins / 1440) + 'd ' + Math.floor(mins / 60) % 24 + 'h'
++          : mins >= 60 ? Math.floor(mins / 60) + 'h ' + mins % 60 + 'm' : mins + 'm';
++        const expired = reset != null && mins <= 0;
++        return (
++          <div key={label} className="space-y-2 rounded-md border p-2.5">
++            <div className="flex items-center justify-between gap-2 font-medium">
++              <span>{label}</span>
++              <span className="shrink-0 text-sm">{expired ? 'Updating' : left + '% left'}</span>
++            </div>
++            {!expired && <div role="meter" aria-label={label + ' remaining'} aria-valuenow={left}
++              aria-valuemin={0} aria-valuemax={100} className="h-2 overflow-hidden rounded-full bg-muted">
++              <div style={{ width: left + '%' }} className={left <= 10 ? 'h-full bg-amber-500' :
++                limits.provider === 'Codex' ? 'h-full bg-foreground/70' : 'h-full bg-violet-500'} />
++            </div>}
++            <div className="flex flex-wrap justify-between gap-1 text-muted-foreground">
++              {reset == null ? 'Reset time unavailable' : expired ? 'Waiting for the next quota window' :
++                <><span>Resets in {countdown}</span><time dateTime={new Date(reset).toISOString()}>{format.format(reset)}</time></>}
++            </div>
++          </div>
++        );
++      })}
++    </div>
++  );
++}
+diff --git a/workspace/frontend/components/chat/agent-message-row.tsx b/workspace/frontend/components/chat/agent-message-row.tsx
+index 2e9c8955..c804c1e7 100644
+--- a/workspace/frontend/components/chat/agent-message-row.tsx
++++ b/workspace/frontend/components/chat/agent-message-row.tsx
+@@ -22,7 +22,7 @@ import { CompletionAudience } from './message-audience';
+ import { ReplyCitation, type ReplyCitationData } from './reply-citation';
+ import { YumiAgentLocation } from './yumi-agent-location';
+ import { YumiSetupCards, yumiSetupCards } from './yumi-setup-cards';
+-import { messageModel } from './message-model';
++import { runLabel } from './message-model';
+ 
+ export interface AgentMessageRowProps {
+   message: WorkspaceMessage;
+@@ -58,6 +58,7 @@ export function AgentMessageRow({ message, agents, agent, agentNames, agentLabel
+   const welcomeLabel = acentaWelcome && typeof message.metadata?.agent_display_name === 'string'
+     ? message.metadata.agent_display_name : null;
+ 
++  const run = runLabel(message);
+   return (
+     <Message className="gap-3 py-2">
+       <MessageAvatar className="self-start">
+@@ -68,7 +69,8 @@ export function AgentMessageRow({ message, agents, agent, agentNames, agentLabel
+           <span className="truncate text-sm font-semibold text-foreground">
+             {fallbackLabel || (agent?.displayName || agent?.builtin ? agentLabel(agent) : welcomeLabel || message.senderName)}
+           </span>
+-          {agent && <AgentOwnershipBadge agent={agent} model={messageModel(message, agent)} />}
++          {agent && <AgentOwnershipBadge agent={agent} />}
++          {run && <span className="max-w-full break-words rounded-md bg-muted px-1.5 py-0.5 text-xs font-normal text-muted-foreground">{run}</span>}
+           {timestamp && <span className="font-normal">{timestamp}</span>}
+         </MessageHeader>
+         <Bubble variant="ghost" className="w-full">
+diff --git a/workspace/frontend/components/chat/chat-view-header.tsx b/workspace/frontend/components/chat/chat-view-header.tsx
+index 206b1b34..83124dec 100644
+--- a/workspace/frontend/components/chat/chat-view-header.tsx
++++ b/workspace/frontend/components/chat/chat-view-header.tsx
+@@ -1,7 +1,7 @@
+ 'use client';
+ 
+ import { useRef, useState } from 'react';
+-import { ChevronLeft, Cpu, Globe, Lock, PanelRight, Pencil, Share2, Square } from 'lucide-react';
++import { ChevronLeft, Cpu, FolderOpen, Globe, Lock, PanelRight, Pencil, Share2, Square } from 'lucide-react';
+ import { Badge } from '@/components/ui/badge';
+ import { Button } from '@/components/ui/button';
+ import { Input } from '@/components/ui/input';
+@@ -74,6 +74,15 @@ export function ChatViewHeader({ sessionId, session, dm, onOpenProfile, canShare
+         {sessionAgents.length > 1 && <Badge variant="secondary">{t('chat.groupBadge')}</Badge>}
+       </>}
+     >
++      {session?.workingDir && (
++        <WithTooltip label={`Project folder: ${session.workingDir}`}>
++          <Badge variant="outline" className="hidden max-w-44 sm:inline-flex">
++            <FolderOpen className="size-3" />
++            <span className="truncate font-mono">{session.workingDir.replace(/\/+$/, '').split('/').pop() || session.workingDir}</span>
++          </Badge>
++        </WithTooltip>
++      )}
++
+       {modelAgent?.model && (
+         <WithTooltip label={t('chat.modelBadgeTitle', { agent: agentLabel(modelAgent) })}><Badge variant="secondary" className="hidden max-w-44 sm:inline-flex">
+           <Cpu />
+diff --git a/workspace/frontend/components/chat/intermediate-steps.tsx b/workspace/frontend/components/chat/intermediate-steps.tsx
+index ada74d91..4436b61a 100644
+--- a/workspace/frontend/components/chat/intermediate-steps.tsx
++++ b/workspace/frontend/components/chat/intermediate-steps.tsx
+@@ -22,6 +22,9 @@ import { useT } from '@/lib/i18n';
+ 
+ // ── Intermediate Steps Group ──
+ 
++import { runLabel } from './message-model';
++import { SubagentCards, extractSubagentRuns, isSubagentMessage } from './subagent-cards';
++
+ interface IntermediateStepsProps {
+   steps: WorkspaceMessage[];
+   agents?: WorkspaceAgent[];
+@@ -52,11 +55,13 @@ export const IntermediateSteps = memo(function IntermediateSteps({ steps, agents
+   const rows = steps.filter((step) => !isPlaceholderThinking(step));
+   if (rows.length === 0 && !active) return null;
+ 
++  const subagentRuns = extractSubagentRuns(rows, active);
++
+   // A task message is a full snapshot. Keep only the latest per author,
+   // including when other agents spoke between two snapshots.
+   const latestTodos = new Map<string, WorkspaceMessage>();
+   for (const step of rows) if (step.messageType === 'todos') latestTodos.set(step.senderName, step);
+-  const detailRows = rows.filter(step => step.messageType !== 'todos' || latestTodos.get(step.senderName) === step);
++  const detailRows = rows.filter(step => !isSubagentMessage(step) && (step.messageType !== 'todos' || latestTodos.get(step.senderName) === step));
+   const senderGroups: { sender: string; steps: WorkspaceMessage[] }[] = [];
+   for (const step of detailRows) {
+     let group = senderGroups[senderGroups.length - 1];
+@@ -66,12 +71,12 @@ export const IntermediateSteps = memo(function IntermediateSteps({ steps, agents
+     }
+     group.steps.push(step);
+   }
+-  const senders = new Set(detailRows.map(step => step.senderName));
+-  const onlySender = senders.size === 1 ? detailRows[0]?.senderName : undefined;
++  const senders = new Set(rows.map(step => step.senderName));
++  const onlySender = senders.size === 1 ? rows[0]?.senderName : undefined;
+   const author = agents?.find(agent => agent.agentName === onlySender);
+   const taskCount = [...latestTodos.values()].reduce((count, message) =>
+     count + (Array.isArray(message.metadata?.todos) ? message.metadata.todos.length : 0), 0);
+-  const stepCount = rows.filter(step => step.messageType !== 'todos').length;
++  const stepCount = rows.filter(step => step.messageType !== 'todos' && !isSubagentMessage(step)).length;
+   const activeTodos = latestTodos.get(lastStep.senderName)?.metadata?.todos;
+   const currentTask = Array.isArray(activeTodos)
+     ? (activeTodos as Todo[]).find(todo => todo.status === 'in_progress')?.content
+@@ -93,8 +98,14 @@ export const IntermediateSteps = memo(function IntermediateSteps({ steps, agents
+   const latestAction = active
+     ? steps.slice().reverse().find(step => step.senderName === lastStep.senderName && step.messageType !== 'todos')
+     : undefined;
++  const runningSubagents = active ? subagentRuns.filter(r => r.status === 'running') : [];
+   let status = t('chat.stepsRunning');
+-  if (active && latestAction) {
++  if (runningSubagents.length > 0) {
++    const summary = runningSubagents
++      .map(r => (r.model ? `${r.role} (${r.model})` : r.role))
++      .join(', ');
++    status = `Running ${runningSubagents.length} ${runningSubagents.length === 1 ? 'subagent' : 'subagents'}: ${summary}`;
++  } else if (active && latestAction) {
+     if (latestAction.messageType === 'thinking') {
+       status = t('chat.thinking');
+     } else {
+@@ -108,6 +119,8 @@ export const IntermediateSteps = memo(function IntermediateSteps({ steps, agents
+     }
+   }
+ 
++  const run = onlySender && steps.slice().reverse().filter(s => !isSubagentMessage(s)).map(step => runLabel(step)).find(Boolean);
++  const label = run || (active && onlySender ? runLabel(lastStep, author) : '');
+   return (
+     <div>
+       {detailRows.length > 0 && (
+@@ -117,10 +130,12 @@ export const IntermediateSteps = memo(function IntermediateSteps({ steps, agents
+               <TraceIcon>
+                 {active ? <LoaderCircle className="animate-spin motion-reduce:animate-none" /> : <Activity />}
+               </TraceIcon>
+-              <span className="min-w-0 truncate">
++              <span className="min-w-0 whitespace-normal break-words text-left">
+                 {onlySender && <span className="mr-1.5 font-medium">{author ? agentLabel(author) : onlySender}</span>}
+                 {t(active ? 'chat.stepsRunning' : 'chat.activity')}
++                {label && <span title={label}> · {label}</span>}
+                 {stepCount > 0 && <span className="text-muted-foreground/70"> · {t('chat.activitySteps', { count: stepCount })}</span>}
++                {subagentRuns.length > 0 && <span className="text-muted-foreground/70"> · {subagentRuns.length} {subagentRuns.length === 1 ? 'subagent' : 'subagents'}</span>}
+                 {taskCount > 0 && <span className="text-muted-foreground/70"> · {t('chat.activityTasks', { count: taskCount })}</span>}
+               </span>
+             </TraceCollapsibleTrigger>
+@@ -145,6 +160,7 @@ export const IntermediateSteps = memo(function IntermediateSteps({ steps, agents
+           </TraceCollapsible>
+         </div>
+       )}
++      {subagentRuns.length > 0 && <SubagentCards runs={subagentRuns} />}
+       {active && <WorkingBubble key={lastStep.senderName} agentName={lastStep.senderName} agents={agents} status={status} task={currentTask} thought={latestThought} />}
+     </div>
+   );
+diff --git a/workspace/frontend/components/chat/message-model.ts b/workspace/frontend/components/chat/message-model.ts
+index 70a8970e..73e5a080 100644
+--- a/workspace/frontend/components/chat/message-model.ts
++++ b/workspace/frontend/components/chat/message-model.ts
+@@ -10,3 +10,17 @@ function knownModel(value: unknown): string | null {
+ export function messageModel(message: Pick<WorkspaceMessage, 'metadata'>, agent?: Pick<WorkspaceAgent, 'model'>): string | null {
+   return knownModel(message.metadata?.model) || knownModel(agent?.model);
+ }
++
++/** Only use settings from the current profile for a live run. */
++export function runLabel(message: Pick<WorkspaceMessage, 'metadata'>, live?: Pick<WorkspaceAgent, 'model'>) {
++  const meta = message.metadata || {};
++  const model = messageModel(message, live);
++  const effort = meta.reasoning_effort ?? meta.reasoningEffort;
++  const configured = meta.model_source === 'settings' || (!knownModel(meta.model) && model);
++  const parts = [];
++  if (model) parts.push(model + (configured ? ' (configured)' : ''));
++  if (typeof effort === 'string' && /^[a-zA-Z0-9_-]{1,24}$/.test(effort)) {
++    parts.push(effort + (meta.effort_source === 'default' ? ' (default)' : '') + ' reasoning');
++  }
++  return parts.join(' · ');
++}
+diff --git a/workspace/frontend/components/chat/thread-settings.tsx b/workspace/frontend/components/chat/thread-settings.tsx
+index 5ef4c775..7b4af8eb 100644
+--- a/workspace/frontend/components/chat/thread-settings.tsx
++++ b/workspace/frontend/components/chat/thread-settings.tsx
+@@ -5,7 +5,7 @@ import { AgentAvatar } from '@/components/agents/agent-avatar';
+ import { HumanAvatar } from './human-avatar';
+ import { ThreadPrivacyControl } from './thread-privacy-control';
+ import { AddThreadParticipants } from './add-thread-participants';
+-import { Plus, Settings, X } from 'lucide-react';
++import { FolderOpen, Plus, Settings, X } from 'lucide-react';
+ import { Spinner } from '@/components/ui/spinner';
+ import { toast } from 'sonner';
+ import { Button } from '@/components/ui/button';
+@@ -54,6 +54,8 @@ export function ThreadSettings({ session }: { session: WorkspaceSession }) {
+   const { refreshAgents, currentUser } = useWorkspace();
+   const [iconDraft, setIconDraft] = useState(session.icon || '');
+   useEffect(() => { setIconDraft(session.icon || ''); }, [session.icon, open]);
++  const [workingDirDraft, setWorkingDirDraft] = useState(session.workingDir || '');
++  useEffect(() => { setWorkingDirDraft(session.workingDir || ''); }, [session.workingDir, open]);
+   const owner = participants?.owner_email || threadOwnerEmail(session);
+   const ownerPerson = participants?.humans.find(person => person.email.toLowerCase() === owner?.toLowerCase());
+   const access = useThreadAccess(session.sessionId);
+@@ -102,6 +104,24 @@ export function ThreadSettings({ session }: { session: WorkspaceSession }) {
+     finally { setBusy(false); }
+   };
+ 
++  const saveWorkingDir = async (workingDir: string | null) => {
++    if (!manage || busy) return;
++    const cleaned = workingDir ? workingDir.trim() : '';
++    if (cleaned && !(cleaned.startsWith('/') || cleaned.startsWith('~/') || cleaned === '~')) {
++      toast.error('Project folder must be an absolute path starting with / or ~');
++      return;
++    }
++    setBusy(true);
++    try {
++      await workspaceApi.updateChannel(session.sessionId, { workingDir: cleaned || null });
++      await refreshAgents();
++      setWorkingDirDraft(cleaned);
++      toast.success(cleaned ? 'Project folder updated' : 'Project folder cleared');
++    } catch (error) {
++      toast.error(error instanceof Error ? error.message : 'Failed to save project folder');
++    } finally { setBusy(false); }
++  };
++
+   const changePermission = async (kind: 'people' | 'agents', value: boolean) => {
+     if (!manage || busy) return;
+     setBusy(true);
+@@ -183,6 +203,42 @@ export function ThreadSettings({ session }: { session: WorkspaceSession }) {
+                 <FieldTitle>{t('threadSettings.visibility')}</FieldTitle>
+                 <ThreadPrivacyControl channelName={session.sessionId} inDialog />
+               </Field>
++              <Field>
++                <FieldLabel htmlFor="thread-working-dir" className="flex items-center gap-1.5">
++                  <FolderOpen className="size-3.5 text-muted-foreground" />
++                  <span>Project folder</span>
++                </FieldLabel>
++                {manage ? (
++                  <div className="flex gap-2">
++                    <Input
++                      id="thread-working-dir"
++                      placeholder="/home/syntist/Documents/my-project"
++                      value={workingDirDraft}
++                      onChange={e => setWorkingDirDraft(e.target.value)}
++                      disabled={busy}
++                      className="min-w-0 flex-1 font-mono text-xs"
++                    />
++                    <Button
++                      disabled={busy || workingDirDraft.trim() === (session.workingDir || '')}
++                      onClick={() => void saveWorkingDir(workingDirDraft.trim() || null)}
++                    >
++                      {t('common.save')}
++                    </Button>
++                    {session.workingDir && (
++                      <Button variant="outline" disabled={busy} onClick={() => void saveWorkingDir(null)}>
++                        Clear
++                      </Button>
++                    )}
++                  </div>
++                ) : (
++                  <p className="truncate font-mono text-xs text-muted-foreground">
++                    {session.workingDir || 'Default (agent folder)'}
++                  </p>
++                )}
++                <p className="text-xs text-muted-foreground">
++                  Agents in this thread run inside this folder and load its project context (AGENTS.md, git repo).
++                </p>
++              </Field>
+               {manage && <>
+                 <FieldSeparator />
+                 <Field orientation="horizontal">
+diff --git a/workspace/frontend/lib/api.ts b/workspace/frontend/lib/api.ts
+index d9a62fc6..23eedc88 100644
+--- a/workspace/frontend/lib/api.ts
++++ b/workspace/frontend/lib/api.ts
+@@ -795,9 +795,9 @@ class WorkspaceApi {
+     });
+   }
+ 
+-  async updateChannel(channelName: string, updates: { title?: string; status?: string; starred?: boolean; pinned?: boolean; isChannel?: boolean; masterAgent?: string; responseMode?: 'proactive' | 'passive'; orchestrationMode?: string; orchestrationInstruction?: string | null; workflowId?: string | null }): Promise<unknown> {
++  async updateChannel(channelName: string, updates: { title?: string; status?: string; starred?: boolean; pinned?: boolean; isChannel?: boolean; masterAgent?: string; responseMode?: 'proactive' | 'passive'; orchestrationMode?: string; orchestrationInstruction?: string | null; workflowId?: string | null; workingDir?: string | null }): Promise<unknown> {
+     // Map camelCase fields → snake_case for the backend.
+-    const { masterAgent, responseMode, orchestrationMode, orchestrationInstruction, workflowId, isChannel, ...rest } = updates;
++    const { masterAgent, responseMode, orchestrationMode, orchestrationInstruction, workflowId, workingDir, isChannel, ...rest } = updates;
+     const body: Record<string, unknown> = { ...rest };
+     if (isChannel !== undefined) body.is_channel = isChannel;
+     if (masterAgent !== undefined) body.master_agent = masterAgent;
+@@ -805,6 +805,7 @@ class WorkspaceApi {
+     if (responseMode !== undefined) body.response_mode = responseMode;
+     if (orchestrationInstruction !== undefined) body.orchestration_instruction = orchestrationInstruction;
+     if (workflowId !== undefined) body.workflow_id = workflowId ?? '';
++    if (workingDir !== undefined) body.working_dir = workingDir ?? '';
+     return this.request(`/v1/workspaces/${this.workspaceId}/channels/${channelName}`, {
+       method: 'PATCH',
+       body: JSON.stringify(body),
+@@ -3097,6 +3098,11 @@ class WorkspaceApi {
+ 
+ /** GET /v1/agents/{agent}/usage. Times are unix ms. */
+ export interface AgentUsage {
++  limits?: {
++    provider: string;
++    checked: number;
++    windows: { label: string; left: number; reset: number | null }[];
++  } | null;
+   agent_name: string;
+   generated_at: number;
+   windows: { days: number; since: number; replies: number; threads: number }[];
+diff --git a/workspace/frontend/lib/i18n/messages/en-US.ts b/workspace/frontend/lib/i18n/messages/en-US.ts
+index 66b3265a..844cd16c 100644
+--- a/workspace/frontend/lib/i18n/messages/en-US.ts
++++ b/workspace/frontend/lib/i18n/messages/en-US.ts
+@@ -3333,7 +3333,7 @@ export const messages = {
+     loadFailed: 'Could not read usage. Try again later.',
+     quota: 'Provider balance and quota',
+     notProvided: 'Not provided',
+-    quotaHint: "Usage, balance and reset times are kept by the provider of the account or key the agent runs on; agents don't report them to the workspace.",
++    quotaHint: "No live limits available. Refresh or check your provider account.",
+     openProvider: 'View on {provider}',
+   },
+   agentHealth: {
+diff --git a/workspace/frontend/lib/types.ts b/workspace/frontend/lib/types.ts
+index 6b6aa521..c83244e0 100644
+--- a/workspace/frontend/lib/types.ts
++++ b/workspace/frontend/lib/types.ts
+@@ -358,6 +358,7 @@ export interface WorkspaceSession {
+   orchestrationInstruction: string | null;
+   // Structured workflow driving this thread (when orchestrationMode === 'workflow')
+   workflowId: string | null;
++  workingDir?: string | null;
+   createdAt: string | null;
+   lastEventAt: number | null; // unix ms timestamp of last message
+ }
+@@ -1122,6 +1123,7 @@ export interface NetworkChannel {
+   response_mode?: 'proactive' | 'passive';
+   orchestration_instruction?: string | null;
+   workflow_id?: string | null;
++  working_dir?: string | null;
+   participants: string[];
+   created_at: number | null;
+   last_event_at: number | null;
+@@ -1271,6 +1273,7 @@ export function networkChannelToSession(ch: NetworkChannel, workspaceId: string)
+     responseMode: ch.response_mode || 'proactive',
+     orchestrationInstruction: ch.orchestration_instruction ?? null,
+     workflowId: ch.workflow_id ?? null,
++    workingDir: ch.working_dir ?? null,
+     createdAt: ch.created_at ? new Date(ch.created_at).toISOString() : null,
+     lastEventAt: ch.last_event_at,
+     unreadCount: ch.unread_count,

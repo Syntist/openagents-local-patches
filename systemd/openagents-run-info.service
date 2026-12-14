@@ -1,0 +1,9 @@
+[Unit]
+Description=Local OpenAgents run metadata socket
+[Service]
+ExecStart=/usr/bin/python3 %h/openagents/deploy/run_info.py
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+[Install]
+WantedBy=default.target

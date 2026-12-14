@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Generic ephemeral subagent runner for OpenAgents orchestrators.
+
+Lets ANY agent (Antigravity, Codex, Claude, Gemini, OpenCode, etc.) spawn
+ephemeral subagents on ANY installed CLI provider with ANY model and reasoning
+level — without registering permanent workspace agents — while streaming live
+`metadata.subagent` cards to the OpenAgents thread UI.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+
+HOME = Path.home()
+DAEMON_YAML = HOME / '.openagents' / 'daemon.yaml'
+DEFAULT_ENDPOINT = 'http://10.0.0.17:8000'
+DEFAULT_WORKSPACE_ID = 'b69ab1c6-2c30-44e1-a8f4-88fccaa0eb46'
+DEFAULT_SLUG = 'a6c66d9d'
+
+EXTRA_PATH_ENTRIES = [
+    str(HOME / '.local' / 'bin'),
+    str(HOME / '.local' / 'share' / 'mise' / 'shims'),
+    str(HOME / '.openagents' / 'nodejs' / 'bin'),
+    str(HOME / '.openagents' / 'nodejs' / 'node_modules' / '.bin'),
+]
+
+
+def build_env():
+    env = os.environ.copy()
+    parts = [p for p in EXTRA_PATH_ENTRIES if os.path.isdir(p)]
+    if env.get('PATH'):
+        parts.append(env['PATH'])
+    env['PATH'] = ':'.join(parts)
+    return env
+
+
+def find_bin(name, env):
+    return shutil.which(name, path=env.get('PATH'))
+
+
+def load_workspace_config():
+    endpoint = os.environ.get('OPENAGENTS_ENDPOINT', DEFAULT_ENDPOINT)
+    workspace_id = os.environ.get('OPENAGENTS_WORKSPACE_ID', DEFAULT_WORKSPACE_ID)
+    token = os.environ.get('OPENAGENTS_WORKSPACE_TOKEN', '')
+    if token:
+        return endpoint, workspace_id, token
+    if not DAEMON_YAML.is_file():
+        return endpoint, workspace_id, ''
+    text = DAEMON_YAML.read_text(encoding='utf-8', errors='replace')
+    # Split network entries under `networks:` (each starts with `- id:`)
+    blocks = re.split(r'\n(?=\s*-\s+id:)', text)
+    for block in blocks:
+        if DEFAULT_WORKSPACE_ID in block or f'slug: {DEFAULT_SLUG}' in block:
+            m_tok = re.search(r'token:\s*["\']?([^\s"\']+)["\']?', block)
+            m_ep = re.search(r'endpoint:\s*["\']?(https?://[^\s"\']+)["\']?', block)
+            m_id = re.search(r'id:\s*["\']?([0-9a-f-]{36})["\']?', block)
+            if m_tok:
+                return (
+                    m_ep.group(1) if m_ep else endpoint,
+                    m_id.group(1) if m_id else workspace_id,
+                    m_tok.group(1),
+                )
+    m_tok = re.search(r'token:\s*["\']?([^\s"\']+)["\']?', text)
+    return endpoint, workspace_id, (m_tok.group(1) if m_tok else '')
+
+
+def post_subagent_event(endpoint, workspace_id, token, channel, parent, subagent):
+    if not token or not channel:
+        return
+    badge = ' · '.join(x for x in (subagent.get('model'), subagent.get('reasoning_effort')) if x)
+    detail = subagent.get('step') or subagent.get('summary') or subagent.get('task') or ''
+    content = f"Subagent [{subagent['role']}{(' · ' + badge) if badge else ''}] ({subagent['status']}){(': ' + detail) if detail else ''}"
+    body = {
+        'network': workspace_id,
+        'type': 'workspace.message.posted',
+        'source': f'openagents:{parent}',
+        'target': f'channel/{channel}',
+        'payload': {
+            'content': content[:1000],
+            'message_type': 'status',
+        },
+        'metadata': {
+            'subagent': {k: v for k, v in subagent.items() if v is not None and v != ''},
+        },
+    }
+    req = urllib.request.Request(
+        f"{endpoint.rstrip('/')}/v1/events",
+        data=json.dumps(body).encode('utf-8'),
+        headers={
+            'Content-Type': 'application/json',
+            'X-Workspace-Token': token,
+        },
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=4):
+            pass
+    except Exception:
+        pass
+
+
+def list_agy_models(env):
+    agy = find_bin('agy', env)
+    if not agy:
+        return []
+    try:
+        out = subprocess.check_output([agy, 'models'], env=env, text=True, timeout=10, stderr=subprocess.DEVNULL)
+    except Exception:
+        return []
+    models = []
+    for line in out.splitlines():
+        parts = line.strip().split('\t')
+        if not parts or not parts[0] or parts[0].startswith('Available'):
+            continue
+        mid = parts[0].strip()
+        label = parts[1].strip() if len(parts) > 1 else mid
+        m = re.search(r'-(low|medium|high|xhigh|max|minimal)$', mid, re.I)
+        models.append({
+            'id': mid,
+            'label': label,
+            'reasoning_effort': m.group(1).lower() if m else None,
+        })
+    return models
+
+
+def list_codex_models():
+    cache = HOME / '.codex' / 'models_cache.json'
+    if not cache.is_file():
+        return []
+    try:
+        data = json.loads(cache.read_text(encoding='utf-8'))
+    except Exception:
+        return []
+    models = []
+    for m in data.get('models', []):
+        slug = m.get('slug')
+        if not slug:
+            continue
+        levels = [r.get('effort') for r in (m.get('supported_reasoning_levels') or []) if r.get('effort')]
+        models.append({
+            'id': slug,
+            'default_reasoning': m.get('default_reasoning_level'),
+            'reasoning_levels': levels,
+        })
+    return models
+
+
+def resolve_agy_model(model, reasoning, env):
+    aliases = {
+        'flash_lite': 'gemini-4-hydrogen-low',
+        'flash': 'gemini-4-hydrogen-medium',
+        'hydrogen': 'gemini-4-hydrogen-medium',
+        'carbon': 'gemini-4-carbon-medium',
+        'neon': 'gemini-4-neon-medium',
+        'pro': 'gemini-4-neon-high',
+        'sonnet': 'claude-sonnet-5-5-medium',
+        'opus': 'claude-opus-5-5-medium',
+    }
+    resolved = aliases.get((model or '').lower(), model or 'gemini-4-hydrogen-medium')
+    effort = (reasoning or '').lower().strip() or None
+
+    available = [m['id'] for m in list_agy_models(env)]
+    if effort:
+        base = re.sub(r'-(low|medium|high|xhigh|max|minimal)$', '', resolved, flags=re.I)
+        candidate = f'{base}-{effort}'
+        if not available or candidate in available:
+            resolved = candidate
+    else:
+        m = re.search(r'-(low|medium|high|xhigh|max|minimal)$', resolved, re.I)
+        if m:
+            effort = m.group(1).lower()
+    return resolved, effort
+
+
+def cmd_models(args):
+    env = build_env()
+    providers = {}
+    want = args.provider.lower() if args.provider else None
+
+    if not want or want in ('agy', 'antigravity'):
+        providers['agy'] = {
+            'installed': bool(find_bin('agy', env)),
+            'models': list_agy_models(env),
+        }
+    if not want or want == 'codex':
+        providers['codex'] = {
+            'installed': bool(find_bin('codex', env)),
+            'models': list_codex_models(),
+        }
+    for p in ('claude', 'gemini', 'opencode'):
+        if not want or want == p:
+            providers[p] = {
+                'installed': bool(find_bin(p, env)),
+                'models': [],
+            }
+
+    if args.json:
+        print(json.dumps(providers, indent=2))
+        return 0
+
+    for pname, info in providers.items():
+        status = 'installed' if info['installed'] else 'not installed'
+        print(f'=== {pname} ({status}) ===')
+        for m in info['models']:
+            if 'reasoning_levels' in m:
+                lv = ','.join(m['reasoning_levels'])
+                print(f"  {m['id']}  (default: {m.get('default_reasoning') or 'default'}; levels: {lv})")
+            else:
+                print(f"  {m['id']}  ({m.get('label', '')})")
+    return 0
+
+
+def run_agy(prompt, model, reasoning, cwd, env, on_step):
+    agy = find_bin('agy', env)
+    if not agy:
+        return 127, '', 'agy CLI not found on PATH'
+    resolved_model, _ = resolve_agy_model(model, reasoning, env)
+    cmd = [agy, '-p', prompt, '--dangerously-skip-permissions', '--output-format', 'stream-json']
+    if resolved_model:
+        cmd.extend(['--model', resolved_model])
+
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    result_text = ''
+    blocks = []
+    pending = ''
+    seen_tools = set()
+    error_msg = ''
+
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        etype = ev.get('event')
+        if etype == 'step_update':
+            step = ev.get('step_update') or {}
+            stype = step.get('step_type')
+            if stype == 'agent_response':
+                delta = step.get('text_delta')
+                if isinstance(delta, str):
+                    pending += delta
+                if step.get('state') == 'DONE':
+                    if pending.strip():
+                        blocks.append(pending.strip())
+                    pending = ''
+            elif stype == 'tool':
+                idx = step.get('step_index')
+                if idx not in seen_tools:
+                    seen_tools.add(idx)
+                    info = step.get('tool_info') or {}
+                    tname = info.get('name') or step.get('tool_name') or 'tool'
+                    params = info.get('parameters') or {}
+                    preview = (
+                        params.get('toolSummary')
+                        or params.get('CommandLine')
+                        or params.get('Path')
+                        or params.get('Query')
+                        or ''
+                    )
+                    on_step(f'{tname} › {str(preview)[:120]}' if preview else tname)
+                    blocks = []
+        elif etype == 'result':
+            res = ev.get('result') or {}
+            if isinstance(res.get('response'), str) and res['response'].strip():
+                result_text = res['response'].strip()
+            if res.get('error'):
+                error_msg = str(res['error'])
+
+    stderr = proc.stderr.read().strip() if proc.stderr else ''
+    code = proc.wait()
+    final_text = result_text or '\n\n'.join(b for b in (*blocks, pending.strip()) if b).strip()
+    return code, final_text, error_msg or stderr
+
+
+def run_codex(prompt, model, reasoning, cwd, env, on_step):
+    codex = find_bin('codex', env)
+    if not codex:
+        return 127, '', 'codex CLI not found on PATH'
+    cmd = [codex, 'exec', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check', '--json']
+    if model:
+        cmd.extend(['-m', model])
+    if reasoning:
+        cmd.extend(['-c', f'model_reasoning_effort="{reasoning}"'])
+    cmd.append('-')
+
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.write(prompt)
+    proc.stdin.close()
+
+    messages = []
+    error_msg = ''
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        etype = ev.get('type')
+        if etype == 'item.completed':
+            item = ev.get('item') or {}
+            itype = item.get('type')
+            if itype == 'agent_message' and item.get('text'):
+                messages.append(item['text'])
+            elif itype == 'command_execution':
+                cmd_str = str(item.get('command') or '')[:120]
+                on_step(f'run › {cmd_str}')
+            elif itype == 'file_change':
+                changes = item.get('changes') or []
+                files = ', '.join(c.get('path', '') for c in changes if isinstance(c, dict) and c.get('path'))
+                on_step(f'edit › {files[:120]}')
+        elif etype in ('turn.failed', 'error'):
+            err = ev.get('error') or ev.get('message') or ''
+            if isinstance(err, dict):
+                err = err.get('message') or json.dumps(err)
+            if err:
+                error_msg = str(err)
+
+    stderr = proc.stderr.read().strip() if proc.stderr else ''
+    code = proc.wait()
+    final_text = '\n\n'.join(messages).strip()
+    return code, final_text, error_msg or stderr
+
+
+def run_generic_cli(provider, prompt, model, reasoning, cwd, env, on_step):
+    binary = find_bin(provider, env)
+    if not binary:
+        return 127, '', f'{provider} CLI not found on PATH'
+    if provider == 'claude':
+        cmd = [binary, '-p', prompt, '--dangerously-skip-permissions', '--output-format', 'text']
+        if model:
+            cmd.extend(['--model', model])
+        if reasoning:
+            cmd.extend(['--effort', reasoning])
+    elif provider == 'gemini':
+        cmd = [binary, '-p', prompt, '-y']
+        if model:
+            cmd.extend(['-m', model])
+    elif provider == 'opencode':
+        cmd = [binary, 'run', prompt]
+        if model:
+            cmd.extend(['-m', model])
+    else:
+        return 2, '', f'Unsupported provider: {provider}'
+
+    on_step(f'running {provider}...')
+    res = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+    return res.returncode, res.stdout.strip(), res.stderr.strip()
+
+
+def cmd_run(args):
+    env = build_env()
+    provider = args.provider.lower().strip()
+    if provider == 'antigravity':
+        provider = 'agy'
+
+    prompt = args.prompt
+    if args.prompt_file:
+        prompt = Path(args.prompt_file).read_text(encoding='utf-8')
+    elif not prompt and not sys.stdin.isatty():
+        prompt = sys.stdin.read()
+    if not prompt or not prompt.strip():
+        print('Error: --prompt, --prompt-file, or stdin prompt is required', file=sys.stderr)
+        return 2
+
+    cwd = args.cwd or os.getcwd()
+    channel = args.channel or os.environ.get('OPENAGENTS_CHANNEL', '')
+    parent = args.parent or os.environ.get('OPENAGENTS_AGENT_NAME', 'orchestrator')
+    role = args.role or f'{provider} worker'
+    sub_id = args.id or f'sub-{uuid.uuid4().hex[:10]}'
+
+    resolved_model = args.model
+    resolved_reasoning = args.reasoning
+    if provider == 'agy':
+        resolved_model, resolved_reasoning = resolve_agy_model(args.model, args.reasoning, env)
+
+    endpoint, workspace_id, token = load_workspace_config()
+    task_preview = re.sub(r'\s+', ' ', prompt.strip())[:240]
+    started = time.time()
+    last_emit = [0.0]
+
+    def emit(status, step=None, summary=None, force=False):
+        now = time.time()
+        if not force and (now - last_emit[0]) < 1.2:
+            return
+        last_emit[0] = now
+        post_subagent_event(endpoint, workspace_id, token, channel, parent, {
+            'id': sub_id,
+            'role': role[:80],
+            'provider': 'antigravity' if provider == 'agy' else provider,
+            'model': resolved_model,
+            'reasoning_effort': resolved_reasoning,
+            'status': status,
+            'task': task_preview,
+            'step': step[:200] if step else None,
+            'summary': summary[:500] if summary else None,
+            'elapsed_ms': int((now - started) * 1000) if status in ('completed', 'failed') else None,
+        })
+
+    emit('running', force=True)
+
+    if provider == 'agy':
+        code, output, err = run_agy(prompt, resolved_model, resolved_reasoning, cwd, env, lambda s: emit('running', step=s))
+    elif provider == 'codex':
+        code, output, err = run_codex(prompt, resolved_model, resolved_reasoning, cwd, env, lambda s: emit('running', step=s))
+    else:
+        code, output, err = run_generic_cli(provider, prompt, resolved_model, resolved_reasoning, cwd, env, lambda s: emit('running', step=s))
+
+    if code == 0:
+        summary = re.sub(r'\s+', ' ', output).strip()[:360] if output else 'Completed'
+        emit('completed', summary=summary, force=True)
+        if output:
+            print(output)
+        return 0
+    else:
+        err_summary = re.sub(r'\s+', ' ', err or output or f'Exited with code {code}').strip()[:360]
+        emit('failed', summary=err_summary, force=True)
+        if output:
+            print(output)
+        if err:
+            print(err, file=sys.stderr)
+        return code or 1
+
+
+def main():
+    parser = argparse.ArgumentParser(prog='oa-subagent', description='Generic ephemeral subagent runner for OpenAgents')
+    sub = parser.add_subparsers(dest='command', required=True)
+
+    p_models = sub.add_parser('models', help='List available models & reasoning levels across providers')
+    p_models.add_argument('--provider', help='Filter to one provider (agy, codex, claude, gemini, opencode)')
+    p_models.add_argument('--json', action='store_true', help='Output JSON')
+    p_models.set_defaults(func=cmd_models)
+
+    p_run = sub.add_parser('run', help='Run an ephemeral subagent on any provider/model/reasoning level')
+    p_run.add_argument('--provider', required=True, help='CLI provider: agy, codex, claude, gemini, opencode')
+    p_run.add_argument('--model', help='Model ID or alias (see `oa-subagent models`)')
+    p_run.add_argument('--reasoning', help='Reasoning effort: low, medium, high, xhigh, max')
+    p_run.add_argument('--role', help='Display role/title for the Subagent Card')
+    p_run.add_argument('--cwd', help='Working directory (project folder)')
+    p_run.add_argument('--channel', help='OpenAgents channel ID for live UI Subagent Card updates')
+    p_run.add_argument('--parent', help='Parent orchestrator agent name (default: orchestrator)')
+    p_run.add_argument('--id', help='Optional explicit subagent ID')
+    p_run.add_argument('--prompt', help='Task prompt text')
+    p_run.add_argument('--prompt-file', help='Read prompt from file')
+    p_run.set_defaults(func=cmd_run)
+
+    args = parser.parse_args()
+    sys.exit(args.func(args))
+
+
+if __name__ == '__main__':
+    main()

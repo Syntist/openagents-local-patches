@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/home/syntist/.openagents/nodejs/bin:/home/syntist/.openagents/nodejs/node_modules/.bin:$PATH"
+REAL_AGN="/home/syntist/.openagents/nodejs/node_modules/.bin/agn"
+NODE_BIN="/home/syntist/.openagents/nodejs/bin/node"
+PATCH_SCRIPT="/home/syntist/.openagents/patches/antigravity-models.js"
+PATCH_SCRIPT2="/home/syntist/.openagents/patches/codex-show-hidden-models.js"
+
+if [[ "${1:-}" == "update" ]]; then
+  "$REAL_AGN" "$@"
+  status=$?
+  if [[ $status -eq 0 && -f "$PATCH_SCRIPT" ]]; then
+    echo "[openagents-patch] Re-attaching antigravity-models module..."
+    "$NODE_BIN" "$PATCH_SCRIPT"
+    [[ -f "$PATCH_SCRIPT2" ]] && "$NODE_BIN" "$PATCH_SCRIPT2"
+    "$NODE_BIN" "$HOME/.openagents/patches/agy-auto.js"
+    [[ -f "$HOME/.openagents/patches/thread-cwd.js" ]] && "$NODE_BIN" "$HOME/.openagents/patches/thread-cwd.js"
+    [[ -f "$HOME/.openagents/patches/generic-subagent-protocol.js" ]] && "$NODE_BIN" "$HOME/.openagents/patches/generic-subagent-protocol.js"
+    if "$REAL_AGN" status >/dev/null 2>&1; then
+      echo "[openagents-patch] Restarting daemon to load patched module..."
+      "$REAL_AGN" restart
+    fi
+  fi
+  exit $status
+fi
+
+exec "$REAL_AGN" "$@"
