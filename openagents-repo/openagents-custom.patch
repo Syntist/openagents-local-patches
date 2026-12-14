@@ -769,6 +769,38 @@ index 5ef4c775..7b4af8eb 100644
                {manage && <>
                  <FieldSeparator />
                  <Field orientation="horizontal">
+diff --git a/workspace/frontend/lib/api-base.ts b/workspace/frontend/lib/api-base.ts
+index 5dbd7394..940b0fbf 100644
+--- a/workspace/frontend/lib/api-base.ts
++++ b/workspace/frontend/lib/api-base.ts
+@@ -10,5 +10,26 @@ export function getProjectPreviewUrl(path: string, apiBase = getApiBaseUrl()): s
+ 
+ /** Keep API traffic direct so frequent browser polling bypasses the frontend CDN. */
+ export function getApiBaseUrl(configured = process.env.NEXT_PUBLIC_API_URL): string {
+-  return (configured || HOSTED_API).replace(/\/+$/, '');
++  const raw = (configured || HOSTED_API).replace(/\/+$/, '');
++  // For self-hosted multi-interface setups (e.g. LAN + ZeroTier/Tailscale),
++  // match the browser's current hostname when the configured API URL uses a
++  // private/LAN IP with an explicit port so remote VPN clients reach the same host.
++  if (typeof window !== 'undefined' && /^https?:\/\//i.test(raw)) {
++    try {
++      const parsed = new URL(raw);
++      const pageHost = window.location.hostname;
++      if (
++        parsed.port &&
++        pageHost &&
++        parsed.hostname !== pageHost &&
++        /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|127\.|localhost$)/.test(parsed.hostname)
++      ) {
++        parsed.hostname = pageHost;
++        return parsed.toString().replace(/\/+$/, '');
++      }
++    } catch {
++      // fall through to raw
++    }
++  }
++  return raw;
+ }
 diff --git a/workspace/frontend/lib/api.ts b/workspace/frontend/lib/api.ts
 index 06524b0f..122dca7d 100644
 --- a/workspace/frontend/lib/api.ts
