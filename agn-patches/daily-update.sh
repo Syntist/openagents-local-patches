@@ -16,7 +16,7 @@ cd /home/syntist/openagents/deploy \
   && podman exec deploy_backend_1 alembic upgrade head \
   && podman restart deploy_backend_1
 
-systemctl --user restart openagents-quota.service openagents-run-info.service || true
+systemctl --user restart openagents-quota.service openagents-run-info.service router-shim.service || true
 
 sleep 10
 curl -sf http://10.0.0.17:8000/health && echo " backend healthy"
